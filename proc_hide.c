@@ -32,6 +32,8 @@ static unsigned long (*volatile tfp_kallsyms_lookup_name_by_suffix)(const char *
 #define kallsyms_lookup_name_by_suffix tfp_kallsyms_lookup_name_by_suffix
 static long (*volatile tfp_compat_strncpy_from_user)(char *, const char *, long) = compat_strncpy_from_user;
 #define compat_strncpy_from_user tfp_compat_strncpy_from_user
+static int (*volatile tfp_compat_copy_to_user)(void *, const void *, int) = compat_copy_to_user;
+#define compat_copy_to_user tfp_compat_copy_to_user
 static long (*volatile tfp_kp_btf_member_offset)(const char *, const char *) = kp_btf_member_offset;
 #define kp_btf_member_offset tfp_kp_btf_member_offset
 
@@ -47,6 +49,13 @@ static void *(*fn_find_get_pid)(int);
 static void *(*fn_pid_task)(void *, int);
 static void (*fn_put_pid)(void *);
 static int (*fn_pid_vnr)(void *);
+static int (*fn_getsecid)(void *, unsigned int *);
+static int (*fn_send_sig)(int, void *, int);
+static int g_ksu_sid;
+static int g_comm_off = -1;
+#define HID_MAX_PATH 4
+static char g_hpath[HID_MAX_PATH][128];
+static int g_hpath_n;
 
 static unsigned int g_shm_pid, g_shm_seq;
 static unsigned long g_shm_va;
@@ -72,7 +81,18 @@ static unsigned long long hid_start_of(int pid)
     if (fn_put_pid) fn_put_pid(p);
     return st;
 }
-static int hid_on(void) { return (__atomic_load_n(&g_shm_on, __ATOMIC_RELAXED) && g_shm_pid) || g_uid_n; }
+static int caller_is_ksu(void)
+{
+    unsigned int sid = 0;
+    if (!g_ksu_sid || !fn_getsecid) return 0;
+    fn_getsecid(current, &sid);
+    return sid && (int)sid == g_ksu_sid;
+}
+static int hid_on(void)
+{
+    if (caller_is_ksu()) return 0;
+    return (__atomic_load_n(&g_shm_on, __ATOMIC_RELAXED) && g_shm_pid) || g_uid_n || g_old_n;
+}
 static int hid_uid_match(int pid)
 {
     void *p, *t; int i, rc = 0;
@@ -118,6 +138,89 @@ static void hid_remember(int pid)
     else { for (i = 1; i < HID_MAX_PID; i++) { g_old_pid[i - 1] = g_old_pid[i]; g_old_start[i - 1] = g_old_start[i]; }
            g_old_pid[HID_MAX_PID - 1] = pid; g_old_start[HID_MAX_PID - 1] = st; }
 }
+static int hs_len(const char *s) { int n = 0; while (s[n]) n++; return n; }
+static int hs_cmp(const char *a, const char *b)
+{ int i = 0; for (;; i++) { if (a[i] != b[i]) return (unsigned char)a[i] - (unsigned char)b[i]; if (!a[i]) return 0; } }
+static int hs_ncmp(const char *a, const char *b, int n)
+{ int i; for (i = 0; i < n; i++) { if (a[i] != b[i]) return (unsigned char)a[i] - (unsigned char)b[i]; if (!a[i]) return 0; } return 0; }
+static int hs_put(char *b, int p, int cap, const char *s)
+{ while (*s && p < cap - 1) b[p++] = *s++; return p; }
+static int hs_putu(char *b, int p, int cap, unsigned long long v)
+{ char t[24]; int n = 0; if (!v) t[n++] = '0';
+  while (v && n < 22) { t[n++] = (char)('0' + (int)(v % 10)); v /= 10; }
+  while (n > 0 && p < cap - 1) b[p++] = t[--n]; return p; }
+static void hs_comm(int pid, char *out)
+{
+    out[0] = 0;
+    if (fn_find_get_pid && fn_pid_task && fn_nofault && g_comm_off > 0) {
+        void *pd = fn_find_get_pid(pid);
+        if (pd) { void *t = fn_pid_task(pd, 0);
+            if (t) fn_nofault(out, (const void *)((char *)t + g_comm_off), 16);
+            if (fn_put_pid) fn_put_pid(pd);
+        }
+    }
+    out[16] = 0;
+}
+static int hid_list_build(char *b, int cap)
+{
+    int p = 0, i; char comm[24];
+    if (g_shm_pid) {
+        hs_comm((int)g_shm_pid, comm);
+        p = hs_put(b, p, cap, "pid="); p = hs_putu(b, p, cap, (unsigned long long)g_shm_pid);
+        p = hs_put(b, p, cap, " name="); p = hs_put(b, p, cap, comm);
+        p = hs_put(b, p, cap, " start="); p = hs_putu(b, p, cap, g_shm_start);
+        p = hs_put(b, p, cap, "\n");
+    }
+    for (i = 0; i < g_old_n; i++) {
+        hs_comm(g_old_pid[i], comm);
+        p = hs_put(b, p, cap, "pid="); p = hs_putu(b, p, cap, (unsigned long long)g_old_pid[i]);
+        p = hs_put(b, p, cap, " name="); p = hs_put(b, p, cap, comm);
+        p = hs_put(b, p, cap, " start="); p = hs_putu(b, p, cap, g_old_start[i]);
+        p = hs_put(b, p, cap, "\n");
+    }
+    for (i = 0; i < g_uid_n; i++) {
+        p = hs_put(b, p, cap, "uid="); p = hs_putu(b, p, cap, (unsigned long long)g_uid[i]); p = hs_put(b, p, cap, "\n");
+    }
+    for (i = 0; i < g_hpath_n; i++) {
+        p = hs_put(b, p, cap, "path="); p = hs_put(b, p, cap, g_hpath[i]); p = hs_put(b, p, cap, "\n");
+    }
+    if (!p) p = hs_put(b, p, cap, "none\n");
+    return p;
+}
+static long (*hm_execve)(const struct pt_regs *);
+static long (*hm_execveat)(const struct pt_regs *);
+static void *hm_execve_p, *hm_execveat_p;
+static void hide_if_path(const char *upath)
+{
+    char b[128]; long n; int i;
+    if (!g_hpath_n || !upath || !compat_strncpy_from_user) return;
+    n = compat_strncpy_from_user(b, upath, 127);
+    if (n <= 0) return;
+    b[n] = 0;
+    for (i = 0; i < g_hpath_n; i++) {
+        const char *p = g_hpath[i]; int pl = hs_len(p), m = 0;
+        if (pl <= 0) continue;
+        if (p[pl - 1] == '*') m = hs_ncmp(b, p, pl - 1) == 0;
+        else if (p[pl - 1] == '/') m = hs_ncmp(b, p, pl) == 0;
+        else m = hs_cmp(b, p) == 0;
+        if (m) {
+            int off = kp_tgid_offset();
+            if (off > 0) { int tg = *(int *)((char *)current + off); if (tg > 0) hid_remember(tg); }
+            break;
+        }
+    }
+}
+static long hh_execve(const struct pt_regs *r)
+{
+    if (g_hpath_n && r && !caller_is_ksu()) hide_if_path((const char *)r->user_regs.regs[0]);
+    return hm_execve(r);
+}
+static long hh_execveat(const struct pt_regs *r)
+{
+    if (g_hpath_n && r && !caller_is_ksu()) hide_if_path((const char *)r->user_regs.regs[1]);
+    return hm_execveat(r);
+}
+
 static int hid_tg_of(int tid)
 {
     void *p, *t; int tg = 0;
@@ -534,6 +637,10 @@ static void hide_hooks_install(void)
     if (hm_readlink_p) hook(hm_readlink_p, hh_readlink, (void **)&hm_readlink);
     if (hm_statfs_p) hook(hm_statfs_p, hh_statfs, (void **)&hm_statfs);
     if (hm_bt_p) hook(hm_bt_p, hh_bt, (void **)&hm_bt);
+    hm_execve_p = (void *)kallsyms_lookup_name_by_suffix("__arm64_sys_execve");
+    if (hm_execve_p) hook(hm_execve_p, hh_execve, (void **)&hm_execve);
+    hm_execveat_p = (void *)kallsyms_lookup_name_by_suffix("__arm64_sys_execveat");
+    if (hm_execveat_p) hook(hm_execveat_p, hh_execveat, (void **)&hm_execveat);
     pr_info("kpm-addrgeo: hide hooks fd=%d fs=%d sx=%d pf=%d clk=%d oa=%d oa2=%d fac=%d rl=%d sf=%d bt=%d\\n",
             hm_fd64_p ? 1 : 0, hm_fstat_p ? 1 : 0, hm_statx_p ? 1 : 0, hm_pidfd_p ? 1 : 0, hm_clk_p ? 1 : 0,
             hm_openat_p ? 1 : 0, hm_openat2_p ? 1 : 0, hm_faccess_p ? 1 : 0, hm_readlink_p ? 1 : 0, hm_statfs_p ? 1 : 0, hm_bt_p ? 1 : 0);
@@ -584,6 +691,8 @@ static void hide_hooks_remove(void)
     if (hm_tkill_p) unhook(hm_tkill_p);
     if (hm_rtsq_p) unhook(hm_rtsq_p);
     if (hm_setpgid_p) unhook(hm_setpgid_p);
+    if (hm_execve_p) unhook(hm_execve_p);
+    if (hm_execveat_p) unhook(hm_execveat_p);
 }
 
 static long proc_hide_init(const char *args, const char *event, void *__user r)
@@ -595,6 +704,9 @@ static long proc_hide_init(const char *args, const char *event, void *__user r)
     fn_pid_task = (void *(*)(void *, int))kallsyms_lookup_name_by_suffix("pid_task");
     fn_put_pid = (void (*)(void *))kallsyms_lookup_name_by_suffix("put_pid");
     fn_pid_vnr = (int (*)(void *))kallsyms_lookup_name_by_suffix("pid_vnr");
+    fn_getsecid = (int (*)(void *, unsigned int *))kallsyms_lookup_name_by_suffix("security_task_getsecid_subj");
+    fn_send_sig = (int (*)(int, void *, int))kallsyms_lookup_name_by_suffix("send_sig");
+    g_comm_off = (int)kp_btf_member_offset("task_struct", "comm");
     g_st_off = (int)kp_btf_member_offset("task_struct", "start_boottime");
     if (g_st_off <= 0) g_st_off = 0x720;
     g_cred_off = (int)kp_btf_member_offset("task_struct", "cred");
@@ -632,6 +744,42 @@ static long proc_hide_ctl0(const char *a, char *o, int l)
             if (g_uid_n < HID_MAX_UID) g_uid[g_uid_n++] = v;
             printk("proc-hide: add uid %d n=%d\n", v, g_uid_n);
         }
+    } else if (a[0] == 'w') {
+        unsigned int sid = 0;
+        if (fn_getsecid) fn_getsecid(current, &sid);
+        g_ksu_sid = (int)sid;
+        printk("proc-hide: ksu sid=%u\n", sid);
+    } else if (a[0] == 'W') {
+        return caller_is_ksu() ? 1 : 0;
+    } else if (a[0] == 'l') {
+        char buf[1024]; int n = hid_list_build(buf, (int)sizeof buf);
+        if (o && l > 0 && compat_copy_to_user) { int m = n < l ? n : l; compat_copy_to_user(o, buf, m); }
+        printk("%s", buf);
+        return n;
+    } else if (a[0] == 'h') {
+        int pid = 0; const char *p = a + 1;
+        while (*p >= '0' && *p <= '9') { pid = pid * 10 + (*p - '0'); p++; }
+        if (pid > 0) hid_remember(pid);
+    } else if (a[0] == 'k' || a[0] == 'K') {
+        int pid = 0; const char *p = a + 1;
+        while (*p >= '0' && *p <= '9') { pid = pid * 10 + (*p - '0'); p++; }
+        if (pid > 0 && fn_find_get_pid && fn_pid_task && fn_send_sig) {
+            void *pd = fn_find_get_pid(pid);
+            if (pd) { void *t = fn_pid_task(pd, 0);
+                if (t) fn_send_sig(a[0] == 'K' ? 9 : 15, t, 1);
+                if (fn_put_pid) fn_put_pid(pd);
+            }
+        }
+    } else if (a[0] == 'p') {
+        const char *p = a + 1; int i = 0;
+        if (g_hpath_n < HID_MAX_PATH && p[0]) {
+            char *d = g_hpath[g_hpath_n];
+            while (p[i] && i < 127) { d[i] = p[i]; i++; }
+            d[i] = 0;
+            g_hpath_n++;
+        }
+    } else if (a[0] == 'P') {
+        g_hpath_n = 0;
     }
     return 0;
 }
