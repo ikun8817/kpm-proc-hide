@@ -29,7 +29,7 @@
 #define PH_SYS(name) (PH_SYSCALL_PREFIX #name)
 
 KPM_NAME("proc-hide");
-KPM_VERSION("0.0.2");
+KPM_VERSION("0.0.3");
 KPM_LICENSE("GPL v2");
 KPM_AUTHOR("ikun8817");
 KPM_DESCRIPTION("proc_hide: hide registered processes from /proc and pid probe syscalls");
