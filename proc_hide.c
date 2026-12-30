@@ -18,6 +18,16 @@
 #define pr_info(...) do { } while (0)
 #endif
 
+/* kallsyms syscall-wrapper prefix for the build target arch. */
+#if defined(__aarch64__)
+#define PH_SYSCALL_PREFIX "__arm64_sys_"
+#elif defined(__x86_64__)
+#define PH_SYSCALL_PREFIX "__x64_sys_"
+#else
+#error "proc-hide: unknown arch; add its syscall wrapper prefix"
+#endif
+#define PH_SYS(name) (PH_SYSCALL_PREFIX #name)
+
 KPM_NAME("proc-hide");
 KPM_VERSION("0.0.2");
 KPM_LICENSE("GPL v2");
@@ -65,6 +75,9 @@ static unsigned long long g_shm_start;        /* start_boottime of registered pr
 #define HID_MAX_UID 8
 static int g_uid[HID_MAX_UID], g_uid_n;
 static int g_cred_off = -1, g_uid_off = -1;   /* task_struct.cred / cred.uid */
+static int g_dent_len_off = -1;               /* dentry.d_name.len (BTF) */
+static int g_dent_name_off = -1;              /* dentry.d_name.name (BTF) */
+static int g_pi_vfs_off = -1;                 /* proc_inode.vfs_inode (BTF) */
 static unsigned int g_shm_magic = 0x4b504d21u, g_shm_key = 0x5a3c9e17u;
 
 #define HID_MAX_PID 64
@@ -187,8 +200,6 @@ static int hid_list_build(char *b, int cap)
     if (!p) p = hs_put(b, p, cap, "none\n");
     return p;
 }
-static long (*hm_execve)(const struct pt_regs *);
-static long (*hm_execveat)(const struct pt_regs *);
 static void *hm_execve_p, *hm_execveat_p;
 static void hide_if_path(const char *upath)
 {
@@ -210,15 +221,17 @@ static void hide_if_path(const char *upath)
         }
     }
 }
-static long hh_execve(const struct pt_regs *r)
+static void hh_execve_before(hook_fargs1_t *fargs, void *udata)
 {
+    struct pt_regs *r = (struct pt_regs *)fargs->arg0;
+    (void)udata;
     if (g_hpath_n && r && !caller_is_ksu()) hide_if_path((const char *)r->user_regs.regs[0]);
-    return hm_execve(r);
 }
-static long hh_execveat(const struct pt_regs *r)
+static void hh_execveat_before(hook_fargs1_t *fargs, void *udata)
 {
+    struct pt_regs *r = (struct pt_regs *)fargs->arg0;
+    (void)udata;
     if (g_hpath_n && r && !caller_is_ksu()) hide_if_path((const char *)r->user_regs.regs[1]);
-    return hm_execveat(r);
 }
 
 static int hid_tg_of(int tid)
@@ -287,98 +300,103 @@ static int hid_path_u(const char __user *up)
     return hid_path_c(b);
 }
 
-static int (*hm_fd64)(void *, const char *, int, long long, unsigned long long, unsigned int);
-static long (*hm_fstat)(const struct pt_regs *);
-static long (*hm_statx)(const struct pt_regs *);
-static long (*hm_pidfd)(const struct pt_regs *);
-static long (*hm_clk)(const struct pt_regs *);
-static long (*hm_openat)(const struct pt_regs *);
-static long (*hm_openat2)(const struct pt_regs *);
-static long (*hm_faccess)(const struct pt_regs *);
-static long (*hm_readlink)(const struct pt_regs *);
-static long (*hm_statfs)(const struct pt_regs *);
-static void (*hm_bt)(void *, void *, void *, int, unsigned long);
 static void *hm_fd64_p, *hm_fstat_p, *hm_statx_p, *hm_pidfd_p, *hm_clk_p, *hm_openat_p, *hm_openat2_p, *hm_faccess_p, *hm_readlink_p, *hm_statfs_p, *hm_bt_p;
 static void *hm_prctl_p;
-static long (*hm_prctl)(const struct pt_regs *);
+#define HH_SKIP(fargs, v) do { (fargs)->skip_origin = 1; (fargs)->ret = (uint64_t)(v); } while (0)
 
-static int hh_fd64(void *ctx, const char *name, int namlen, long long off, unsigned long long ino, unsigned int d_type)
+static void hh_fd64_before(hook_fargs6_t *fargs, void *udata)
 {
+    const char *name = (const char *)fargs->arg1;
+    int namlen = (int)fargs->arg2;
+    (void)udata;
     if (hid_on() && name && namlen > 0) {
         int pid = 0, ok = 1, i;
         if (namlen <= 7) {
             for (i = 0; i < namlen; i++) { if (name[i] < '0' || name[i] > '9') { ok = 0; break; } pid = pid * 10 + (name[i] - '0'); }
-            if (ok && namlen > 0 && (hid_pid(pid) || hid_tid(pid))) return 0;
+            if (ok && namlen > 0 && (hid_pid(pid) || hid_tid(pid))) { HH_SKIP(fargs, 0); return; }
         }
         if (namlen > 4 && namlen <= 11 && name[0] == 'p' && name[1] == 'i' && name[2] == 'd' && name[3] == '_') {
             int v = 0, d = 0;
             for (i = 4; i < namlen; i++) { if (name[i] < '0' || name[i] > '9') { d = 0; break; } v = v * 10 + (name[i] - '0'); d++; }
-            if (d && hid_pid(v)) return 0;
+            if (d && hid_pid(v)) { HH_SKIP(fargs, 0); return; }
         }
     }
-    return hm_fd64(ctx, name, namlen, off, ino, d_type);
 }
 
-static long hh_fstat(const struct pt_regs *r)
+static void hh_fstat_before(hook_fargs1_t *fargs, void *udata)
 {
-    if (hid_on() && r && hid_path_u((const char __user *)r->user_regs.regs[1])) return -2;
-    return hm_fstat(r);
+    struct pt_regs *r = (struct pt_regs *)fargs->arg0;
+    (void)udata;
+    if (hid_on() && r && hid_path_u((const char __user *)r->user_regs.regs[1])) HH_SKIP(fargs, -2);
 }
-static long hh_statx(const struct pt_regs *r)
+static void hh_statx_before(hook_fargs1_t *fargs, void *udata)
 {
-    if (hid_on() && r && hid_path_u((const char __user *)r->user_regs.regs[1])) return -2;
-    return hm_statx(r);
+    struct pt_regs *r = (struct pt_regs *)fargs->arg0;
+    (void)udata;
+    if (hid_on() && r && hid_path_u((const char __user *)r->user_regs.regs[1])) HH_SKIP(fargs, -2);
 }
-static long hh_pidfd(const struct pt_regs *r)
+static void hh_pidfd_before(hook_fargs1_t *fargs, void *udata)
 {
-    if (hid_on() && r && hid_any((int)r->user_regs.regs[0])) return -3;
-    return hm_pidfd(r);
+    struct pt_regs *r = (struct pt_regs *)fargs->arg0;
+    (void)udata;
+    if (hid_on() && r && hid_any((int)r->user_regs.regs[0])) HH_SKIP(fargs, -3);
 }
-static long hh_clk(const struct pt_regs *r)
+static void hh_clk_before(hook_fargs1_t *fargs, void *udata)
 {
+    struct pt_regs *r = (struct pt_regs *)fargs->arg0;
+    (void)udata;
     if (hid_on() && r) {
         int clk = (int)r->user_regs.regs[0];
-        if ((clk & 3) == 2) { int pid = ~(clk >> 3); if (hid_any(pid)) return -3; }
+        if ((clk & 3) == 2) { int pid = ~(clk >> 3); if (hid_any(pid)) HH_SKIP(fargs, -3); }
     }
-    return hm_clk(r);
 }
-static long hh_openat(const struct pt_regs *r)
+static void hh_openat_before(hook_fargs1_t *fargs, void *udata)
 {
-    if (hid_on() && r && hid_path_u((const char __user *)r->user_regs.regs[1])) return -2;
-    return hm_openat(r);
+    struct pt_regs *r = (struct pt_regs *)fargs->arg0;
+    (void)udata;
+    if (hid_on() && r && hid_path_u((const char __user *)r->user_regs.regs[1])) HH_SKIP(fargs, -2);
 }
-static long hh_openat2(const struct pt_regs *r)
+static void hh_openat2_before(hook_fargs1_t *fargs, void *udata)
 {
-    if (hid_on() && r && hid_path_u((const char __user *)r->user_regs.regs[1])) return -2;
-    return hm_openat2(r);
+    struct pt_regs *r = (struct pt_regs *)fargs->arg0;
+    (void)udata;
+    if (hid_on() && r && hid_path_u((const char __user *)r->user_regs.regs[1])) HH_SKIP(fargs, -2);
 }
-static long hh_faccess(const struct pt_regs *r)
+static void hh_faccess_before(hook_fargs1_t *fargs, void *udata)
 {
-    if (hid_on() && r && hid_path_u((const char __user *)r->user_regs.regs[1])) return -2;
-    return hm_faccess(r);
+    struct pt_regs *r = (struct pt_regs *)fargs->arg0;
+    (void)udata;
+    if (hid_on() && r && hid_path_u((const char __user *)r->user_regs.regs[1])) HH_SKIP(fargs, -2);
 }
-static long hh_readlink(const struct pt_regs *r)
+static void hh_readlink_before(hook_fargs1_t *fargs, void *udata)
 {
-    if (hid_on() && r && hid_path_u((const char __user *)r->user_regs.regs[1])) return -2;
-    return hm_readlink(r);
+    struct pt_regs *r = (struct pt_regs *)fargs->arg0;
+    (void)udata;
+    if (hid_on() && r && hid_path_u((const char __user *)r->user_regs.regs[1])) HH_SKIP(fargs, -2);
 }
-static long hh_statfs(const struct pt_regs *r)
+static void hh_statfs_before(hook_fargs1_t *fargs, void *udata)
 {
-    if (hid_on() && r && hid_path_u((const char __user *)r->user_regs.regs[0])) return -2;
-    return hm_statfs(r);
+    struct pt_regs *r = (struct pt_regs *)fargs->arg0;
+    (void)udata;
+    if (hid_on() && r && hid_path_u((const char __user *)r->user_regs.regs[0])) HH_SKIP(fargs, -2);
 }
-static void hh_bt(void *proc, void *thread, void *tr, int reply, unsigned long extra)
+static void hh_bt_before(hook_fargs5_t *fargs, void *udata)
 {
+    void *tr = (void *)fargs->arg2;
+    int reply = (int)fargs->arg3;
+    (void)udata;
     if (!reply && tr) {
         unsigned int *cp = (unsigned int *)((char *)tr + 16);
         if (*cp == 0x6f696665u) *cp = 0;
     }
-    hm_bt(proc, thread, tr, reply, extra);
 }
 
-static long hh_prctl(const struct pt_regs *r)
+static void hh_prctl_before(hook_fargs1_t *fargs, void *udata)
 {
-    if (r && (int)r->user_regs.regs[0] == 0x4b505247) {
+    struct pt_regs *r = (struct pt_regs *)fargs->arg0;
+    (void)udata;
+    if (!r) return;
+    if ((uint32_t)r->user_regs.regs[0] == 0x4b505247) {
         pr_info("proc-hide: prctl register va=%#lx magic=%#x key=%#x tg=%d\n", (unsigned long)r->user_regs.regs[1], (unsigned)r->user_regs.regs[2], (unsigned)r->user_regs.regs[3], kp_tgid_offset());
         unsigned long va = (unsigned long)r->user_regs.regs[1];
         unsigned int magic = (unsigned int)r->user_regs.regs[2];
@@ -392,28 +410,31 @@ static long hh_prctl(const struct pt_regs *r)
             g_shm_start = hid_start_of(tg);
             g_shm_magic = magic; g_shm_key = key;
             __atomic_store_n(&g_shm_on, 1, __ATOMIC_RELEASE);
-            return 0;
+            fargs->skip_origin = 1;
+            fargs->ret = 0;
+            return;
         }
-        return -1;
+        fargs->skip_origin = 1;
+        fargs->ret = (uint64_t)-1;
+        return;
     }
-    return hm_prctl(r);
 }
 
 /* ---- extra proc_hide: VFS lookup / fork inheritance / existence probes ---- */
-static void *(*hm_ppl)(void *, void *, unsigned int);
 static void *hm_ppl_p;
-static void (*hm_wut)(void *);
 static void *hm_wut_p;
 
 /* proc_pid_lookup: hides /proc/<pid> at the VFS lookup layer, so symlinks,
  * relative paths, chdir, /proc/self/root/proc/N and compat syscalls all hit it. */
-static void *hh_ppl(void *dir, void *dentry, unsigned int flags)
+static void hh_ppl_before(hook_fargs3_t *fargs, void *udata)
 {
+    void *dentry = (void *)fargs->arg1;
+    (void)udata;
     if (hid_on() && dentry && fn_nofault) {
         unsigned int len = 0; unsigned long nm = 0;
-        fn_nofault(&len, (const void *)((char *)dentry + 0x24), 4);   /* qstr.len */
+        fn_nofault(&len, (const void *)((char *)dentry + g_dent_len_off), 4);   /* dentry.d_name.len */
         if (len > 0 && len <= 7) {
-            fn_nofault(&nm, (const void *)((char *)dentry + 0x28), 8); /* qstr.name */
+            fn_nofault(&nm, (const void *)((char *)dentry + g_dent_name_off), 8); /* dentry.d_name.name */
             if (nm) {
                 int v = 0, ok = 1; unsigned int i;
                 for (i = 0; i < len; i++) {
@@ -426,38 +447,39 @@ static void *hh_ppl(void *dir, void *dentry, unsigned int flags)
                     int me = 0, tv = 0;
                     if (kp_tgid_offset() > 0) me = *(int *)((char *)current + kp_tgid_offset());
                     tv = hid_tg_of(v);
-                    if (v != me && tv != me && (hid_pid(v) || (tv > 0 && hid_pid(tv)))) return (void *)-2;
+                    if (v != me && tv != me && (hid_pid(v) || (tv > 0 && hid_pid(tv)))) { HH_SKIP(fargs, -2); return; }
                 }
             }
         }
     }
-    return hm_ppl(dir, dentry, flags);
 }
 
-static int (*hm_ppp)(void *, void *, int);
 static void *hm_ppp_p;
 
 /* proc_pid_permission: covers dcache-positive paths (symlink target, cached
  * /proc/<pid> after target touched /proc/self) that never re-enter lookup. */
-static int hh_ppp(void *userns, void *inode, int mask)
+static void hh_ppp_before(hook_fargs3_t *fargs, void *udata)
 {
+    void *inode = (void *)fargs->arg1;
+    (void)udata;
     if (hid_on() && inode && fn_nofault && fn_pid_vnr) {
         unsigned long pidp = 0;
-        fn_nofault(&pidp, (const void *)((char *)inode - 0x48), 8); /* proc_inode.vfs_inode */
+        fn_nofault(&pidp, (const void *)((char *)inode - g_pi_vfs_off), 8); /* proc_inode vfs_inode -> proc_inode.pid */
         if (pidp) {
             int v = fn_pid_vnr((void *)pidp);
             if (v > 0) {
                 int me = 0, tv = hid_tg_of(v);
                 if (kp_tgid_offset() > 0) me = *(int *)((char *)current + kp_tgid_offset());
-                if (v != me && tv != me && (hid_pid(v) || (tv > 0 && hid_pid(tv)))) return -2;
+                if (v != me && tv != me && (hid_pid(v) || (tv > 0 && hid_pid(tv)))) { HH_SKIP(fargs, -2); return; }
             }
         }
     }
-    return hm_ppp(userns, inode, mask);
 }
 
-static void hh_wut(void *p)
+static void hh_wut_before(hook_fargs1_t *fargs, void *udata)
 {
+    void *p = (void *)fargs->arg0;
+    (void)udata;
     if (hid_on() && p && kp_tgid_offset() > 0) {
         int me = *(int *)((char *)current + kp_tgid_offset());
         if (me > 0 && hid_pid(me)) {
@@ -466,36 +488,103 @@ static void hh_wut(void *p)
             if (cg > 0) hid_remember(cg);
         }
     }
-    hm_wut(p);
 }
 
-static long (*hm_kill)(const struct pt_regs *);
-static long (*hm_tgkill)(const struct pt_regs *);
-static long (*hm_sga)(const struct pt_regs *);
-static long (*hm_sgs)(const struct pt_regs *);
-static long (*hm_sss)(const struct pt_regs *);
-static long (*hm_gpri)(const struct pt_regs *);
-static long (*hm_spri)(const struct pt_regs *);
-static long (*hm_prl)(const struct pt_regs *);
-static long (*hm_iog)(const struct pt_regs *);
-static long (*hm_ios)(const struct pt_regs *);
-static long (*hm_pvr)(const struct pt_regs *);
-static long (*hm_pvw)(const struct pt_regs *);
 static void *hm_kill_p, *hm_tgkill_p, *hm_sga_p, *hm_sgs_p, *hm_sss_p, *hm_gpri_p, *hm_spri_p;
 static void *hm_prl_p, *hm_iog_p, *hm_ios_p, *hm_pvr_p, *hm_pvw_p;
 
-static long hh_kill(const struct pt_regs *r) { if (hid_on() && r) { int pid = (int)r->user_regs.regs[0]; if (hid_any(pid)) return -3; if (pid < -1 && hid_pid(-pid)) return -3; } return hm_kill(r); }
-static long hh_tgkill(const struct pt_regs *r) { if (hid_on() && r) { int tg = (int)r->user_regs.regs[0], tid = (int)r->user_regs.regs[1]; if (tg > 0 && hid_pid(tg)) return -3; if (tid > 0 && hid_tid(tid)) return -3; } return hm_tgkill(r); }
-static long hh_sga(const struct pt_regs *r) { if (hid_on() && r) { int pid = (int)r->user_regs.regs[0]; if (hid_any(pid)) return -3; } return hm_sga(r); }
-static long hh_sgs(const struct pt_regs *r) { if (hid_on() && r) { int pid = (int)r->user_regs.regs[0]; if (hid_any(pid)) return -3; } return hm_sgs(r); }
-static long hh_sss(const struct pt_regs *r) { if (hid_on() && r) { int pid = (int)r->user_regs.regs[0]; if (hid_any(pid)) return -3; } return hm_sss(r); }
-static long hh_gpri(const struct pt_regs *r) { if (hid_on() && r) { int which = (int)r->user_regs.regs[0], who = (int)r->user_regs.regs[1]; if ((which == 0 && hid_any(who)) || (which == 1 && who > 0 && hid_pid(who))) return -3; } return hm_gpri(r); }
-static long hh_spri(const struct pt_regs *r) { if (hid_on() && r) { int which = (int)r->user_regs.regs[0], who = (int)r->user_regs.regs[1]; if ((which == 0 && hid_any(who)) || (which == 1 && who > 0 && hid_pid(who))) return -3; } return hm_spri(r); }
-static long hh_prl(const struct pt_regs *r) { if (hid_on() && r) { int pid = (int)r->user_regs.regs[0]; if (hid_any(pid)) return -3; } return hm_prl(r); }
-static long hh_iog(const struct pt_regs *r) { if (hid_on() && r) { int which = (int)r->user_regs.regs[0], who = (int)r->user_regs.regs[1]; if ((which == 1 && hid_any(who)) || (which == 2 && who > 0 && hid_pid(who))) return -3; } return hm_iog(r); }
-static long hh_ios(const struct pt_regs *r) { if (hid_on() && r) { int which = (int)r->user_regs.regs[0], who = (int)r->user_regs.regs[1]; if ((which == 1 && hid_any(who)) || (which == 2 && who > 0 && hid_pid(who))) return -3; } return hm_ios(r); }
-static long hh_pvr(const struct pt_regs *r) { if (hid_on() && r) { int pid = (int)r->user_regs.regs[0]; if (hid_any(pid)) return -3; } return hm_pvr(r); }
-static long hh_pvw(const struct pt_regs *r) { if (hid_on() && r) { int pid = (int)r->user_regs.regs[0]; if (hid_any(pid)) return -3; } return hm_pvw(r); }
+static void hh_kill_before(hook_fargs1_t *fargs, void *udata)
+{
+    struct pt_regs *r = (struct pt_regs *)fargs->arg0;
+    (void)udata;
+    if (hid_on() && r) {
+        int pid = (int)r->user_regs.regs[0];
+        if (hid_any(pid)) { HH_SKIP(fargs, -3); return; }
+        if (pid < -1 && hid_pid(-pid)) { HH_SKIP(fargs, -3); return; }
+    }
+}
+static void hh_tgkill_before(hook_fargs1_t *fargs, void *udata)
+{
+    struct pt_regs *r = (struct pt_regs *)fargs->arg0;
+    (void)udata;
+    if (hid_on() && r) {
+        int tg = (int)r->user_regs.regs[0], tid = (int)r->user_regs.regs[1];
+        if (tg > 0 && hid_pid(tg)) { HH_SKIP(fargs, -3); return; }
+        if (tid > 0 && hid_tid(tid)) { HH_SKIP(fargs, -3); return; }
+    }
+}
+static void hh_sga_before(hook_fargs1_t *fargs, void *udata)
+{
+    struct pt_regs *r = (struct pt_regs *)fargs->arg0;
+    (void)udata;
+    if (hid_on() && r) { int pid = (int)r->user_regs.regs[0]; if (hid_any(pid)) HH_SKIP(fargs, -3); }
+}
+static void hh_sgs_before(hook_fargs1_t *fargs, void *udata)
+{
+    struct pt_regs *r = (struct pt_regs *)fargs->arg0;
+    (void)udata;
+    if (hid_on() && r) { int pid = (int)r->user_regs.regs[0]; if (hid_any(pid)) HH_SKIP(fargs, -3); }
+}
+static void hh_sss_before(hook_fargs1_t *fargs, void *udata)
+{
+    struct pt_regs *r = (struct pt_regs *)fargs->arg0;
+    (void)udata;
+    if (hid_on() && r) { int pid = (int)r->user_regs.regs[0]; if (hid_any(pid)) HH_SKIP(fargs, -3); }
+}
+static void hh_gpri_before(hook_fargs1_t *fargs, void *udata)
+{
+    struct pt_regs *r = (struct pt_regs *)fargs->arg0;
+    (void)udata;
+    if (hid_on() && r) {
+        int which = (int)r->user_regs.regs[0], who = (int)r->user_regs.regs[1];
+        if ((which == 0 && hid_any(who)) || (which == 1 && who > 0 && hid_pid(who))) HH_SKIP(fargs, -3);
+    }
+}
+static void hh_spri_before(hook_fargs1_t *fargs, void *udata)
+{
+    struct pt_regs *r = (struct pt_regs *)fargs->arg0;
+    (void)udata;
+    if (hid_on() && r) {
+        int which = (int)r->user_regs.regs[0], who = (int)r->user_regs.regs[1];
+        if ((which == 0 && hid_any(who)) || (which == 1 && who > 0 && hid_pid(who))) HH_SKIP(fargs, -3);
+    }
+}
+static void hh_prl_before(hook_fargs1_t *fargs, void *udata)
+{
+    struct pt_regs *r = (struct pt_regs *)fargs->arg0;
+    (void)udata;
+    if (hid_on() && r) { int pid = (int)r->user_regs.regs[0]; if (hid_any(pid)) HH_SKIP(fargs, -3); }
+}
+static void hh_iog_before(hook_fargs1_t *fargs, void *udata)
+{
+    struct pt_regs *r = (struct pt_regs *)fargs->arg0;
+    (void)udata;
+    if (hid_on() && r) {
+        int which = (int)r->user_regs.regs[0], who = (int)r->user_regs.regs[1];
+        if ((which == 1 && hid_any(who)) || (which == 2 && who > 0 && hid_pid(who))) HH_SKIP(fargs, -3);
+    }
+}
+static void hh_ios_before(hook_fargs1_t *fargs, void *udata)
+{
+    struct pt_regs *r = (struct pt_regs *)fargs->arg0;
+    (void)udata;
+    if (hid_on() && r) {
+        int which = (int)r->user_regs.regs[0], who = (int)r->user_regs.regs[1];
+        if ((which == 1 && hid_any(who)) || (which == 2 && who > 0 && hid_pid(who))) HH_SKIP(fargs, -3);
+    }
+}
+static void hh_pvr_before(hook_fargs1_t *fargs, void *udata)
+{
+    struct pt_regs *r = (struct pt_regs *)fargs->arg0;
+    (void)udata;
+    if (hid_on() && r) { int pid = (int)r->user_regs.regs[0]; if (hid_any(pid)) HH_SKIP(fargs, -3); }
+}
+static void hh_pvw_before(hook_fargs1_t *fargs, void *udata)
+{
+    struct pt_regs *r = (struct pt_regs *)fargs->arg0;
+    (void)udata;
+    if (hid_on() && r) { int pid = (int)r->user_regs.regs[0]; if (hid_any(pid)) HH_SKIP(fargs, -3); }
+}
 
 
 /* ---- remaining pid-existence probes (non-root reachable) ---- */
@@ -506,216 +595,346 @@ static int hid_pidarg(unsigned long v)
     return hid_any(pid);
 }
 
-static long (*hm_gpgid)(const struct pt_regs *);
-static long (*hm_gsid)(const struct pt_regs *);
-static long (*hm_sgparam)(const struct pt_regs *);
-static long (*hm_ssparam)(const struct pt_regs *);
-static long (*hm_srrgi)(const struct pt_regs *);
-static long (*hm_ssa)(const struct pt_regs *);
-static long (*hm_sgattr)(const struct pt_regs *);
-static long (*hm_ssattr)(const struct pt_regs *);
-static long (*hm_grl)(const struct pt_regs *);
-static long (*hm_kcmp)(const struct pt_regs *);
-static long (*hm_rtgsi)(const struct pt_regs *);
-static long (*hm_ptrace)(const struct pt_regs *);
-static long (*hm_peo)(const struct pt_regs *);
 static void *hm_gpgid_p, *hm_gsid_p, *hm_sgparam_p, *hm_ssparam_p, *hm_srrgi_p, *hm_ssa_p;
 static void *hm_sgattr_p, *hm_ssattr_p, *hm_grl_p, *hm_kcmp_p, *hm_rtgsi_p, *hm_ptrace_p, *hm_peo_p;
 
-static long hh_gpgid(const struct pt_regs *r) { if (hid_on() && r && hid_pidarg(r->user_regs.regs[0])) return -3; return hm_gpgid(r); }
-static long hh_gsid(const struct pt_regs *r) { if (hid_on() && r && hid_pidarg(r->user_regs.regs[0])) return -3; return hm_gsid(r); }
-static long hh_sgparam(const struct pt_regs *r) { if (hid_on() && r && hid_pidarg(r->user_regs.regs[0])) return -3; return hm_sgparam(r); }
-static long hh_ssparam(const struct pt_regs *r) { if (hid_on() && r && hid_pidarg(r->user_regs.regs[0])) return -3; return hm_ssparam(r); }
-static long hh_srrgi(const struct pt_regs *r) { if (hid_on() && r && hid_pidarg(r->user_regs.regs[0])) return -3; return hm_srrgi(r); }
-static long hh_ssa(const struct pt_regs *r) { if (hid_on() && r && hid_pidarg(r->user_regs.regs[0])) return -3; return hm_ssa(r); }
-static long hh_sgattr(const struct pt_regs *r) { if (hid_on() && r && hid_pidarg(r->user_regs.regs[0])) return -3; return hm_sgattr(r); }
-static long hh_ssattr(const struct pt_regs *r) { if (hid_on() && r && hid_pidarg(r->user_regs.regs[0])) return -3; return hm_ssattr(r); }
-static long hh_grl(const struct pt_regs *r) { if (hid_on() && r && hid_pidarg(r->user_regs.regs[0])) return -3; return hm_grl(r); }
-static long hh_kcmp(const struct pt_regs *r) { if (hid_on() && r && (hid_pidarg(r->user_regs.regs[0]) || hid_pidarg(r->user_regs.regs[1]))) return -3; return hm_kcmp(r); }
-static long hh_rtgsi(const struct pt_regs *r) { if (hid_on() && r && (hid_pidarg(r->user_regs.regs[0]) || hid_pidarg(r->user_regs.regs[1]))) return -3; return hm_rtgsi(r); }
-static long hh_ptrace(const struct pt_regs *r) { if (hid_on() && r && hid_pidarg(r->user_regs.regs[1])) return -3; return hm_ptrace(r); }
-static long hh_peo(const struct pt_regs *r) { if (hid_on() && r && hid_pidarg(r->user_regs.regs[1])) return -3; return hm_peo(r); }
+static void hh_gpgid_before(hook_fargs1_t *fargs, void *udata)
+{
+    struct pt_regs *r = (struct pt_regs *)fargs->arg0;
+    (void)udata;
+    if (hid_on() && r && hid_pidarg(r->user_regs.regs[0])) HH_SKIP(fargs, -3);
+}
+static void hh_gsid_before(hook_fargs1_t *fargs, void *udata)
+{
+    struct pt_regs *r = (struct pt_regs *)fargs->arg0;
+    (void)udata;
+    if (hid_on() && r && hid_pidarg(r->user_regs.regs[0])) HH_SKIP(fargs, -3);
+}
+static void hh_sgparam_before(hook_fargs1_t *fargs, void *udata)
+{
+    struct pt_regs *r = (struct pt_regs *)fargs->arg0;
+    (void)udata;
+    if (hid_on() && r && hid_pidarg(r->user_regs.regs[0])) HH_SKIP(fargs, -3);
+}
+static void hh_ssparam_before(hook_fargs1_t *fargs, void *udata)
+{
+    struct pt_regs *r = (struct pt_regs *)fargs->arg0;
+    (void)udata;
+    if (hid_on() && r && hid_pidarg(r->user_regs.regs[0])) HH_SKIP(fargs, -3);
+}
+static void hh_srrgi_before(hook_fargs1_t *fargs, void *udata)
+{
+    struct pt_regs *r = (struct pt_regs *)fargs->arg0;
+    (void)udata;
+    if (hid_on() && r && hid_pidarg(r->user_regs.regs[0])) HH_SKIP(fargs, -3);
+}
+static void hh_ssa_before(hook_fargs1_t *fargs, void *udata)
+{
+    struct pt_regs *r = (struct pt_regs *)fargs->arg0;
+    (void)udata;
+    if (hid_on() && r && hid_pidarg(r->user_regs.regs[0])) HH_SKIP(fargs, -3);
+}
+static void hh_sgattr_before(hook_fargs1_t *fargs, void *udata)
+{
+    struct pt_regs *r = (struct pt_regs *)fargs->arg0;
+    (void)udata;
+    if (hid_on() && r && hid_pidarg(r->user_regs.regs[0])) HH_SKIP(fargs, -3);
+}
+static void hh_ssattr_before(hook_fargs1_t *fargs, void *udata)
+{
+    struct pt_regs *r = (struct pt_regs *)fargs->arg0;
+    (void)udata;
+    if (hid_on() && r && hid_pidarg(r->user_regs.regs[0])) HH_SKIP(fargs, -3);
+}
+static void hh_grl_before(hook_fargs1_t *fargs, void *udata)
+{
+    struct pt_regs *r = (struct pt_regs *)fargs->arg0;
+    (void)udata;
+    if (hid_on() && r && hid_pidarg(r->user_regs.regs[0])) HH_SKIP(fargs, -3);
+}
+static void hh_kcmp_before(hook_fargs1_t *fargs, void *udata)
+{
+    struct pt_regs *r = (struct pt_regs *)fargs->arg0;
+    (void)udata;
+    if (hid_on() && r && (hid_pidarg(r->user_regs.regs[0]) || hid_pidarg(r->user_regs.regs[1]))) HH_SKIP(fargs, -3);
+}
+static void hh_rtgsi_before(hook_fargs1_t *fargs, void *udata)
+{
+    struct pt_regs *r = (struct pt_regs *)fargs->arg0;
+    (void)udata;
+    if (hid_on() && r && (hid_pidarg(r->user_regs.regs[0]) || hid_pidarg(r->user_regs.regs[1]))) HH_SKIP(fargs, -3);
+}
+static void hh_ptrace_before(hook_fargs1_t *fargs, void *udata)
+{
+    struct pt_regs *r = (struct pt_regs *)fargs->arg0;
+    (void)udata;
+    if (hid_on() && r && hid_pidarg(r->user_regs.regs[1])) HH_SKIP(fargs, -3);
+}
+static void hh_peo_before(hook_fargs1_t *fargs, void *udata)
+{
+    struct pt_regs *r = (struct pt_regs *)fargs->arg0;
+    (void)udata;
+    if (hid_on() && r && hid_pidarg(r->user_regs.regs[1])) HH_SKIP(fargs, -3);
+}
 
 
 /* ---- last app-reachable pid probes: tkill / rt_sigqueueinfo / setpgid ---- */
-static long (*hm_tkill)(const struct pt_regs *);
-static long (*hm_rtsq)(const struct pt_regs *);
-static long (*hm_setpgid)(const struct pt_regs *);
 static void *hm_tkill_p, *hm_rtsq_p, *hm_setpgid_p;
-static long hh_tkill(const struct pt_regs *r) { if (hid_on() && r && hid_pidarg(r->user_regs.regs[0])) return -3; return hm_tkill(r); }
-static long hh_rtsq(const struct pt_regs *r) { if (hid_on() && r && hid_pidarg(r->user_regs.regs[0])) return -3; return hm_rtsq(r); }
-static long hh_setpgid(const struct pt_regs *r) { if (hid_on() && r && hid_pidarg(r->user_regs.regs[0])) return -3; return hm_setpgid(r); }
+static void hh_tkill_before(hook_fargs1_t *fargs, void *udata)
+{
+    struct pt_regs *r = (struct pt_regs *)fargs->arg0;
+    (void)udata;
+    if (hid_on() && r && hid_pidarg(r->user_regs.regs[0])) HH_SKIP(fargs, -3);
+}
+static void hh_rtsq_before(hook_fargs1_t *fargs, void *udata)
+{
+    struct pt_regs *r = (struct pt_regs *)fargs->arg0;
+    (void)udata;
+    if (hid_on() && r && hid_pidarg(r->user_regs.regs[0])) HH_SKIP(fargs, -3);
+}
+static void hh_setpgid_before(hook_fargs1_t *fargs, void *udata)
+{
+    struct pt_regs *r = (struct pt_regs *)fargs->arg0;
+    (void)udata;
+    if (hid_on() && r && hid_pidarg(r->user_regs.regs[0])) HH_SKIP(fargs, -3);
+}
+
+#define HH_WRAP(p, n, cb) do { if (p) hook_wrap((p), (n), (void *)(cb), NULL, NULL); } while (0)
 
 static void hide_hooks_install(void)
 {
     hm_fd64_p = (void *)kallsyms_lookup_name_by_suffix("filldir64");
-    hm_fstat_p = (void *)kallsyms_lookup_name_by_suffix("__arm64_sys_newfstatat");
-    hm_statx_p = (void *)kallsyms_lookup_name_by_suffix("__arm64_sys_statx");
-    hm_pidfd_p = (void *)kallsyms_lookup_name_by_suffix("__arm64_sys_pidfd_open");
-    hm_clk_p = (void *)kallsyms_lookup_name_by_suffix("__arm64_sys_clock_gettime");
-    hm_openat_p = (void *)kallsyms_lookup_name_by_suffix("__arm64_sys_openat");
-    hm_openat2_p = (void *)kallsyms_lookup_name_by_suffix("__arm64_sys_openat2");
-    hm_faccess_p = (void *)kallsyms_lookup_name_by_suffix("__arm64_sys_faccessat");
-    hm_readlink_p = (void *)kallsyms_lookup_name_by_suffix("__arm64_sys_readlinkat");
-    hm_statfs_p = (void *)kallsyms_lookup_name_by_suffix("__arm64_sys_statfs");
+    hm_fstat_p = (void *)kallsyms_lookup_name_by_suffix(PH_SYS(newfstatat));
+    hm_statx_p = (void *)kallsyms_lookup_name_by_suffix(PH_SYS(statx));
+    hm_pidfd_p = (void *)kallsyms_lookup_name_by_suffix(PH_SYS(pidfd_open));
+    hm_clk_p = (void *)kallsyms_lookup_name_by_suffix(PH_SYS(clock_gettime));
+    hm_openat_p = (void *)kallsyms_lookup_name_by_suffix(PH_SYS(openat));
+    hm_openat2_p = (void *)kallsyms_lookup_name_by_suffix(PH_SYS(openat2));
+    hm_faccess_p = (void *)kallsyms_lookup_name_by_suffix(PH_SYS(faccessat));
+    hm_readlink_p = (void *)kallsyms_lookup_name_by_suffix(PH_SYS(readlinkat));
+    hm_statfs_p = (void *)kallsyms_lookup_name_by_suffix(PH_SYS(statfs));
     hm_bt_p = (void *)kallsyms_lookup_name_by_suffix("binder_transaction");
-    hm_prctl_p = (void *)kallsyms_lookup_name_by_suffix("__arm64_sys_prctl");
-    if (hm_prctl_p) { hook_err_t ep = hook(hm_prctl_p, hh_prctl, (void **)&hm_prctl); pr_info("kpm-addrgeo: prctl hook p=%px err=%ld\n", hm_prctl_p, (long)ep); }
+    hm_prctl_p = (void *)kallsyms_lookup_name_by_suffix(PH_SYS(prctl));
+    if (hm_prctl_p) { hook_err_t ep = hook_wrap(hm_prctl_p, 1, (void *)hh_prctl_before, NULL, NULL); pr_info("proc-hide: prctl hook p=%px err=%ld\n", hm_prctl_p, (long)ep); }
     hm_ppl_p = (void *)kallsyms_lookup_name_by_suffix("proc_pid_lookup");
-    if (hm_ppl_p) hook(hm_ppl_p, hh_ppl, (void **)&hm_ppl);
+    if (hm_ppl_p) HH_WRAP(hm_ppl_p, 3, hh_ppl_before);
     hm_wut_p = (void *)kallsyms_lookup_name_by_suffix("wake_up_new_task");
-    if (hm_wut_p) hook(hm_wut_p, hh_wut, (void **)&hm_wut);
+    if (hm_wut_p) HH_WRAP(hm_wut_p, 1, hh_wut_before);
     hm_ppp_p = (void *)kallsyms_lookup_name_by_suffix("proc_pid_permission");
-    if (hm_ppp_p) hook(hm_ppp_p, hh_ppp, (void **)&hm_ppp);
-    hm_kill_p = (void *)kallsyms_lookup_name_by_suffix("__arm64_sys_kill");
-    if (hm_kill_p) hook(hm_kill_p, hh_kill, (void **)&hm_kill);
-    hm_tgkill_p = (void *)kallsyms_lookup_name_by_suffix("__arm64_sys_tgkill");
-    if (hm_tgkill_p) hook(hm_tgkill_p, hh_tgkill, (void **)&hm_tgkill);
-    hm_sga_p = (void *)kallsyms_lookup_name_by_suffix("__arm64_sys_sched_getaffinity");
-    if (hm_sga_p) hook(hm_sga_p, hh_sga, (void **)&hm_sga);
-    hm_sgs_p = (void *)kallsyms_lookup_name_by_suffix("__arm64_sys_sched_getscheduler");
-    if (hm_sgs_p) hook(hm_sgs_p, hh_sgs, (void **)&hm_sgs);
-    hm_sss_p = (void *)kallsyms_lookup_name_by_suffix("__arm64_sys_sched_setscheduler");
-    if (hm_sss_p) hook(hm_sss_p, hh_sss, (void **)&hm_sss);
-    hm_gpri_p = (void *)kallsyms_lookup_name_by_suffix("__arm64_sys_getpriority");
-    if (hm_gpri_p) hook(hm_gpri_p, hh_gpri, (void **)&hm_gpri);
-    hm_spri_p = (void *)kallsyms_lookup_name_by_suffix("__arm64_sys_setpriority");
-    if (hm_spri_p) hook(hm_spri_p, hh_spri, (void **)&hm_spri);
-    hm_prl_p = (void *)kallsyms_lookup_name_by_suffix("__arm64_sys_prlimit64");
-    if (hm_prl_p) hook(hm_prl_p, hh_prl, (void **)&hm_prl);
-    hm_iog_p = (void *)kallsyms_lookup_name_by_suffix("__arm64_sys_ioprio_get");
-    if (hm_iog_p) hook(hm_iog_p, hh_iog, (void **)&hm_iog);
-    hm_ios_p = (void *)kallsyms_lookup_name_by_suffix("__arm64_sys_ioprio_set");
-    if (hm_ios_p) hook(hm_ios_p, hh_ios, (void **)&hm_ios);
-    hm_pvr_p = (void *)kallsyms_lookup_name_by_suffix("__arm64_sys_process_vm_readv");
-    if (hm_pvr_p) hook(hm_pvr_p, hh_pvr, (void **)&hm_pvr);
-    hm_pvw_p = (void *)kallsyms_lookup_name_by_suffix("__arm64_sys_process_vm_writev");
-    if (hm_pvw_p) hook(hm_pvw_p, hh_pvw, (void **)&hm_pvw);
-    hm_gpgid_p = (void *)kallsyms_lookup_name_by_suffix("__arm64_sys_getpgid");
-    if (hm_gpgid_p) hook(hm_gpgid_p, hh_gpgid, (void **)&hm_gpgid);
-    hm_gsid_p = (void *)kallsyms_lookup_name_by_suffix("__arm64_sys_getsid");
-    if (hm_gsid_p) hook(hm_gsid_p, hh_gsid, (void **)&hm_gsid);
-    hm_sgparam_p = (void *)kallsyms_lookup_name_by_suffix("__arm64_sys_sched_getparam");
-    if (hm_sgparam_p) hook(hm_sgparam_p, hh_sgparam, (void **)&hm_sgparam);
-    hm_ssparam_p = (void *)kallsyms_lookup_name_by_suffix("__arm64_sys_sched_setparam");
-    if (hm_ssparam_p) hook(hm_ssparam_p, hh_ssparam, (void **)&hm_ssparam);
-    hm_srrgi_p = (void *)kallsyms_lookup_name_by_suffix("__arm64_sys_sched_rr_get_interval");
-    if (hm_srrgi_p) hook(hm_srrgi_p, hh_srrgi, (void **)&hm_srrgi);
-    hm_ssa_p = (void *)kallsyms_lookup_name_by_suffix("__arm64_sys_sched_setaffinity");
-    if (hm_ssa_p) hook(hm_ssa_p, hh_ssa, (void **)&hm_ssa);
-    hm_sgattr_p = (void *)kallsyms_lookup_name_by_suffix("__arm64_sys_sched_getattr");
-    if (hm_sgattr_p) hook(hm_sgattr_p, hh_sgattr, (void **)&hm_sgattr);
-    hm_ssattr_p = (void *)kallsyms_lookup_name_by_suffix("__arm64_sys_sched_setattr");
-    if (hm_ssattr_p) hook(hm_ssattr_p, hh_ssattr, (void **)&hm_ssattr);
-    hm_grl_p = (void *)kallsyms_lookup_name_by_suffix("__arm64_sys_get_robust_list");
-    if (hm_grl_p) hook(hm_grl_p, hh_grl, (void **)&hm_grl);
-    hm_kcmp_p = (void *)kallsyms_lookup_name_by_suffix("__arm64_sys_kcmp");
-    if (hm_kcmp_p) hook(hm_kcmp_p, hh_kcmp, (void **)&hm_kcmp);
-    hm_rtgsi_p = (void *)kallsyms_lookup_name_by_suffix("__arm64_sys_rt_tgsigqueueinfo");
-    if (hm_rtgsi_p) hook(hm_rtgsi_p, hh_rtgsi, (void **)&hm_rtgsi);
-    hm_ptrace_p = (void *)kallsyms_lookup_name_by_suffix("__arm64_sys_ptrace");
-    if (hm_ptrace_p) hook(hm_ptrace_p, hh_ptrace, (void **)&hm_ptrace);
-    hm_peo_p = (void *)kallsyms_lookup_name_by_suffix("__arm64_sys_perf_event_open");
-    if (hm_peo_p) hook(hm_peo_p, hh_peo, (void **)&hm_peo);
-    hm_tkill_p = (void *)kallsyms_lookup_name_by_suffix("__arm64_sys_tkill");
-    if (hm_tkill_p) hook(hm_tkill_p, hh_tkill, (void **)&hm_tkill);
-    hm_rtsq_p = (void *)kallsyms_lookup_name_by_suffix("__arm64_sys_rt_sigqueueinfo");
-    if (hm_rtsq_p) hook(hm_rtsq_p, hh_rtsq, (void **)&hm_rtsq);
-    hm_setpgid_p = (void *)kallsyms_lookup_name_by_suffix("__arm64_sys_setpgid");
-    if (hm_setpgid_p) hook(hm_setpgid_p, hh_setpgid, (void **)&hm_setpgid);
-    pr_info("kpm-addrgeo: hide2 hooks ppl=%d wut=%d kill=%d tgk=%d sga=%d sgs=%d sss=%d gpri=%d spri=%d prl=%d iog=%d ios=%d pvr=%d pvw=%d\n",
+    if (hm_ppp_p) HH_WRAP(hm_ppp_p, 3, hh_ppp_before);
+    hm_kill_p = (void *)kallsyms_lookup_name_by_suffix(PH_SYS(kill));
+    if (hm_kill_p) HH_WRAP(hm_kill_p, 1, hh_kill_before);
+    hm_tgkill_p = (void *)kallsyms_lookup_name_by_suffix(PH_SYS(tgkill));
+    if (hm_tgkill_p) HH_WRAP(hm_tgkill_p, 1, hh_tgkill_before);
+    hm_sga_p = (void *)kallsyms_lookup_name_by_suffix(PH_SYS(sched_getaffinity));
+    if (hm_sga_p) HH_WRAP(hm_sga_p, 1, hh_sga_before);
+    hm_sgs_p = (void *)kallsyms_lookup_name_by_suffix(PH_SYS(sched_getscheduler));
+    if (hm_sgs_p) HH_WRAP(hm_sgs_p, 1, hh_sgs_before);
+    hm_sss_p = (void *)kallsyms_lookup_name_by_suffix(PH_SYS(sched_setscheduler));
+    if (hm_sss_p) HH_WRAP(hm_sss_p, 1, hh_sss_before);
+    hm_gpri_p = (void *)kallsyms_lookup_name_by_suffix(PH_SYS(getpriority));
+    if (hm_gpri_p) HH_WRAP(hm_gpri_p, 1, hh_gpri_before);
+    hm_spri_p = (void *)kallsyms_lookup_name_by_suffix(PH_SYS(setpriority));
+    if (hm_spri_p) HH_WRAP(hm_spri_p, 1, hh_spri_before);
+    hm_prl_p = (void *)kallsyms_lookup_name_by_suffix(PH_SYS(prlimit64));
+    if (hm_prl_p) HH_WRAP(hm_prl_p, 1, hh_prl_before);
+    hm_iog_p = (void *)kallsyms_lookup_name_by_suffix(PH_SYS(ioprio_get));
+    if (hm_iog_p) HH_WRAP(hm_iog_p, 1, hh_iog_before);
+    hm_ios_p = (void *)kallsyms_lookup_name_by_suffix(PH_SYS(ioprio_set));
+    if (hm_ios_p) HH_WRAP(hm_ios_p, 1, hh_ios_before);
+    hm_pvr_p = (void *)kallsyms_lookup_name_by_suffix(PH_SYS(process_vm_readv));
+    if (hm_pvr_p) HH_WRAP(hm_pvr_p, 1, hh_pvr_before);
+    hm_pvw_p = (void *)kallsyms_lookup_name_by_suffix(PH_SYS(process_vm_writev));
+    if (hm_pvw_p) HH_WRAP(hm_pvw_p, 1, hh_pvw_before);
+    hm_gpgid_p = (void *)kallsyms_lookup_name_by_suffix(PH_SYS(getpgid));
+    if (hm_gpgid_p) HH_WRAP(hm_gpgid_p, 1, hh_gpgid_before);
+    hm_gsid_p = (void *)kallsyms_lookup_name_by_suffix(PH_SYS(getsid));
+    if (hm_gsid_p) HH_WRAP(hm_gsid_p, 1, hh_gsid_before);
+    hm_sgparam_p = (void *)kallsyms_lookup_name_by_suffix(PH_SYS(sched_getparam));
+    if (hm_sgparam_p) HH_WRAP(hm_sgparam_p, 1, hh_sgparam_before);
+    hm_ssparam_p = (void *)kallsyms_lookup_name_by_suffix(PH_SYS(sched_setparam));
+    if (hm_ssparam_p) HH_WRAP(hm_ssparam_p, 1, hh_ssparam_before);
+    hm_srrgi_p = (void *)kallsyms_lookup_name_by_suffix(PH_SYS(sched_rr_get_interval));
+    if (hm_srrgi_p) HH_WRAP(hm_srrgi_p, 1, hh_srrgi_before);
+    hm_ssa_p = (void *)kallsyms_lookup_name_by_suffix(PH_SYS(sched_setaffinity));
+    if (hm_ssa_p) HH_WRAP(hm_ssa_p, 1, hh_ssa_before);
+    hm_sgattr_p = (void *)kallsyms_lookup_name_by_suffix(PH_SYS(sched_getattr));
+    if (hm_sgattr_p) HH_WRAP(hm_sgattr_p, 1, hh_sgattr_before);
+    hm_ssattr_p = (void *)kallsyms_lookup_name_by_suffix(PH_SYS(sched_setattr));
+    if (hm_ssattr_p) HH_WRAP(hm_ssattr_p, 1, hh_ssattr_before);
+    hm_grl_p = (void *)kallsyms_lookup_name_by_suffix(PH_SYS(get_robust_list));
+    if (hm_grl_p) HH_WRAP(hm_grl_p, 1, hh_grl_before);
+    hm_kcmp_p = (void *)kallsyms_lookup_name_by_suffix(PH_SYS(kcmp));
+    if (hm_kcmp_p) HH_WRAP(hm_kcmp_p, 1, hh_kcmp_before);
+    hm_rtgsi_p = (void *)kallsyms_lookup_name_by_suffix(PH_SYS(rt_tgsigqueueinfo));
+    if (hm_rtgsi_p) HH_WRAP(hm_rtgsi_p, 1, hh_rtgsi_before);
+    hm_ptrace_p = (void *)kallsyms_lookup_name_by_suffix(PH_SYS(ptrace));
+    if (hm_ptrace_p) HH_WRAP(hm_ptrace_p, 1, hh_ptrace_before);
+    hm_peo_p = (void *)kallsyms_lookup_name_by_suffix(PH_SYS(perf_event_open));
+    if (hm_peo_p) HH_WRAP(hm_peo_p, 1, hh_peo_before);
+    hm_tkill_p = (void *)kallsyms_lookup_name_by_suffix(PH_SYS(tkill));
+    if (hm_tkill_p) HH_WRAP(hm_tkill_p, 1, hh_tkill_before);
+    hm_rtsq_p = (void *)kallsyms_lookup_name_by_suffix(PH_SYS(rt_sigqueueinfo));
+    if (hm_rtsq_p) HH_WRAP(hm_rtsq_p, 1, hh_rtsq_before);
+    hm_setpgid_p = (void *)kallsyms_lookup_name_by_suffix(PH_SYS(setpgid));
+    if (hm_setpgid_p) HH_WRAP(hm_setpgid_p, 1, hh_setpgid_before);
+    pr_info("proc-hide: hide2 hooks ppl=%d wut=%d kill=%d tgk=%d sga=%d sgs=%d sss=%d gpri=%d spri=%d prl=%d iog=%d ios=%d pvr=%d pvw=%d\n",
             hm_ppl_p ? 1 : 0, hm_wut_p ? 1 : 0, hm_kill_p ? 1 : 0, hm_tgkill_p ? 1 : 0, hm_sga_p ? 1 : 0, hm_sgs_p ? 1 : 0, hm_sss_p ? 1 : 0,
             hm_gpri_p ? 1 : 0, hm_spri_p ? 1 : 0, hm_prl_p ? 1 : 0, hm_iog_p ? 1 : 0, hm_ios_p ? 1 : 0, hm_pvr_p ? 1 : 0, hm_pvw_p ? 1 : 0);
-    if (hm_fd64_p) hook(hm_fd64_p, hh_fd64, (void **)&hm_fd64);
-    if (hm_fstat_p) hook(hm_fstat_p, hh_fstat, (void **)&hm_fstat);
-    if (hm_statx_p) hook(hm_statx_p, hh_statx, (void **)&hm_statx);
-    if (hm_pidfd_p) hook(hm_pidfd_p, hh_pidfd, (void **)&hm_pidfd);
-    if (hm_clk_p) hook(hm_clk_p, hh_clk, (void **)&hm_clk);
-    if (hm_openat_p) hook(hm_openat_p, hh_openat, (void **)&hm_openat);
-    if (hm_openat2_p) hook(hm_openat2_p, hh_openat2, (void **)&hm_openat2);
-    if (hm_faccess_p) hook(hm_faccess_p, hh_faccess, (void **)&hm_faccess);
-    if (hm_readlink_p) hook(hm_readlink_p, hh_readlink, (void **)&hm_readlink);
-    if (hm_statfs_p) hook(hm_statfs_p, hh_statfs, (void **)&hm_statfs);
-    if (hm_bt_p) hook(hm_bt_p, hh_bt, (void **)&hm_bt);
-    hm_execve_p = (void *)kallsyms_lookup_name_by_suffix("__arm64_sys_execve");
-    if (hm_execve_p) hook(hm_execve_p, hh_execve, (void **)&hm_execve);
-    hm_execveat_p = (void *)kallsyms_lookup_name_by_suffix("__arm64_sys_execveat");
-    if (hm_execveat_p) hook(hm_execveat_p, hh_execveat, (void **)&hm_execveat);
-    pr_info("kpm-addrgeo: hide hooks fd=%d fs=%d sx=%d pf=%d clk=%d oa=%d oa2=%d fac=%d rl=%d sf=%d bt=%d\\n",
+    if (hm_fd64_p) HH_WRAP(hm_fd64_p, 6, hh_fd64_before);
+    if (hm_fstat_p) HH_WRAP(hm_fstat_p, 1, hh_fstat_before);
+    if (hm_statx_p) HH_WRAP(hm_statx_p, 1, hh_statx_before);
+    if (hm_pidfd_p) HH_WRAP(hm_pidfd_p, 1, hh_pidfd_before);
+    if (hm_clk_p) HH_WRAP(hm_clk_p, 1, hh_clk_before);
+    if (hm_openat_p) HH_WRAP(hm_openat_p, 1, hh_openat_before);
+    if (hm_openat2_p) HH_WRAP(hm_openat2_p, 1, hh_openat2_before);
+    if (hm_faccess_p) HH_WRAP(hm_faccess_p, 1, hh_faccess_before);
+    if (hm_readlink_p) HH_WRAP(hm_readlink_p, 1, hh_readlink_before);
+    if (hm_statfs_p) HH_WRAP(hm_statfs_p, 1, hh_statfs_before);
+    if (hm_bt_p) HH_WRAP(hm_bt_p, 5, hh_bt_before);
+    hm_execve_p = (void *)kallsyms_lookup_name_by_suffix(PH_SYS(execve));
+    if (hm_execve_p) HH_WRAP(hm_execve_p, 1, hh_execve_before);
+    hm_execveat_p = (void *)kallsyms_lookup_name_by_suffix(PH_SYS(execveat));
+    if (hm_execveat_p) HH_WRAP(hm_execveat_p, 1, hh_execveat_before);
+    pr_info("proc-hide: hide hooks fd=%d fs=%d sx=%d pf=%d clk=%d oa=%d oa2=%d fac=%d rl=%d sf=%d bt=%d\\n",
             hm_fd64_p ? 1 : 0, hm_fstat_p ? 1 : 0, hm_statx_p ? 1 : 0, hm_pidfd_p ? 1 : 0, hm_clk_p ? 1 : 0,
             hm_openat_p ? 1 : 0, hm_openat2_p ? 1 : 0, hm_faccess_p ? 1 : 0, hm_readlink_p ? 1 : 0, hm_statfs_p ? 1 : 0, hm_bt_p ? 1 : 0);
+    {
+        void **ps[] = { &hm_fd64_p, &hm_fstat_p, &hm_statx_p, &hm_pidfd_p, &hm_clk_p, &hm_openat_p, &hm_openat2_p, &hm_faccess_p, &hm_readlink_p, &hm_statfs_p, &hm_bt_p, &hm_prctl_p,
+                        &hm_ppl_p, &hm_wut_p, &hm_ppp_p,
+                        &hm_kill_p, &hm_tgkill_p, &hm_sga_p, &hm_sgs_p, &hm_sss_p, &hm_gpri_p, &hm_spri_p,
+                        &hm_prl_p, &hm_iog_p, &hm_ios_p, &hm_pvr_p, &hm_pvw_p,
+                        &hm_gpgid_p, &hm_gsid_p, &hm_sgparam_p, &hm_ssparam_p, &hm_srrgi_p, &hm_ssa_p, &hm_sgattr_p, &hm_ssattr_p, &hm_grl_p, &hm_kcmp_p, &hm_rtgsi_p, &hm_ptrace_p, &hm_peo_p,
+                        &hm_tkill_p, &hm_rtsq_p, &hm_setpgid_p,
+                        &hm_execve_p, &hm_execveat_p };
+        int i, got = 0, tot = (int)(sizeof ps / sizeof ps[0]);
+        for (i = 0; i < tot; i++) if (*ps[i]) got++;
+        printk("proc-hide: hooks %d/%d present\n", got, tot);
+    }
 }
 
 static void hide_hooks_remove(void)
 {
-    if (hm_fd64_p) unhook(hm_fd64_p);
-    if (hm_fstat_p) unhook(hm_fstat_p);
-    if (hm_statx_p) unhook(hm_statx_p);
-    if (hm_pidfd_p) unhook(hm_pidfd_p);
-    if (hm_clk_p) unhook(hm_clk_p);
-    if (hm_openat_p) unhook(hm_openat_p);
-    if (hm_openat2_p) unhook(hm_openat2_p);
-    if (hm_faccess_p) unhook(hm_faccess_p);
-    if (hm_readlink_p) unhook(hm_readlink_p);
-    if (hm_statfs_p) unhook(hm_statfs_p);
-    if (hm_bt_p) unhook(hm_bt_p);
-    if (hm_prctl_p) unhook(hm_prctl_p);
-    if (hm_ppl_p) unhook(hm_ppl_p);
-    if (hm_wut_p) unhook(hm_wut_p);
-    if (hm_ppp_p) unhook(hm_ppp_p);
-    if (hm_kill_p) unhook(hm_kill_p);
-    if (hm_tgkill_p) unhook(hm_tgkill_p);
-    if (hm_sga_p) unhook(hm_sga_p);
-    if (hm_sgs_p) unhook(hm_sgs_p);
-    if (hm_sss_p) unhook(hm_sss_p);
-    if (hm_gpri_p) unhook(hm_gpri_p);
-    if (hm_spri_p) unhook(hm_spri_p);
-    if (hm_prl_p) unhook(hm_prl_p);
-    if (hm_iog_p) unhook(hm_iog_p);
-    if (hm_ios_p) unhook(hm_ios_p);
-    if (hm_pvr_p) unhook(hm_pvr_p);
-    if (hm_pvw_p) unhook(hm_pvw_p);
-    if (hm_gpgid_p) unhook(hm_gpgid_p);
-    if (hm_gsid_p) unhook(hm_gsid_p);
-    if (hm_sgparam_p) unhook(hm_sgparam_p);
-    if (hm_ssparam_p) unhook(hm_ssparam_p);
-    if (hm_srrgi_p) unhook(hm_srrgi_p);
-    if (hm_ssa_p) unhook(hm_ssa_p);
-    if (hm_sgattr_p) unhook(hm_sgattr_p);
-    if (hm_ssattr_p) unhook(hm_ssattr_p);
-    if (hm_grl_p) unhook(hm_grl_p);
-    if (hm_kcmp_p) unhook(hm_kcmp_p);
-    if (hm_rtgsi_p) unhook(hm_rtgsi_p);
-    if (hm_ptrace_p) unhook(hm_ptrace_p);
-    if (hm_peo_p) unhook(hm_peo_p);
-    if (hm_tkill_p) unhook(hm_tkill_p);
-    if (hm_rtsq_p) unhook(hm_rtsq_p);
-    if (hm_setpgid_p) unhook(hm_setpgid_p);
-    if (hm_execve_p) unhook(hm_execve_p);
-    if (hm_execveat_p) unhook(hm_execveat_p);
+    if (hm_fd64_p) hook_unwrap(hm_fd64_p, (void *)hh_fd64_before, NULL);
+    if (hm_fstat_p) hook_unwrap(hm_fstat_p, (void *)hh_fstat_before, NULL);
+    if (hm_statx_p) hook_unwrap(hm_statx_p, (void *)hh_statx_before, NULL);
+    if (hm_pidfd_p) hook_unwrap(hm_pidfd_p, (void *)hh_pidfd_before, NULL);
+    if (hm_clk_p) hook_unwrap(hm_clk_p, (void *)hh_clk_before, NULL);
+    if (hm_openat_p) hook_unwrap(hm_openat_p, (void *)hh_openat_before, NULL);
+    if (hm_openat2_p) hook_unwrap(hm_openat2_p, (void *)hh_openat2_before, NULL);
+    if (hm_faccess_p) hook_unwrap(hm_faccess_p, (void *)hh_faccess_before, NULL);
+    if (hm_readlink_p) hook_unwrap(hm_readlink_p, (void *)hh_readlink_before, NULL);
+    if (hm_statfs_p) hook_unwrap(hm_statfs_p, (void *)hh_statfs_before, NULL);
+    if (hm_bt_p) hook_unwrap(hm_bt_p, (void *)hh_bt_before, NULL);
+    if (hm_prctl_p) hook_unwrap(hm_prctl_p, (void *)hh_prctl_before, NULL);
+    if (hm_ppl_p) hook_unwrap(hm_ppl_p, (void *)hh_ppl_before, NULL);
+    if (hm_wut_p) hook_unwrap(hm_wut_p, (void *)hh_wut_before, NULL);
+    if (hm_ppp_p) hook_unwrap(hm_ppp_p, (void *)hh_ppp_before, NULL);
+    if (hm_kill_p) hook_unwrap(hm_kill_p, (void *)hh_kill_before, NULL);
+    if (hm_tgkill_p) hook_unwrap(hm_tgkill_p, (void *)hh_tgkill_before, NULL);
+    if (hm_sga_p) hook_unwrap(hm_sga_p, (void *)hh_sga_before, NULL);
+    if (hm_sgs_p) hook_unwrap(hm_sgs_p, (void *)hh_sgs_before, NULL);
+    if (hm_sss_p) hook_unwrap(hm_sss_p, (void *)hh_sss_before, NULL);
+    if (hm_gpri_p) hook_unwrap(hm_gpri_p, (void *)hh_gpri_before, NULL);
+    if (hm_spri_p) hook_unwrap(hm_spri_p, (void *)hh_spri_before, NULL);
+    if (hm_prl_p) hook_unwrap(hm_prl_p, (void *)hh_prl_before, NULL);
+    if (hm_iog_p) hook_unwrap(hm_iog_p, (void *)hh_iog_before, NULL);
+    if (hm_ios_p) hook_unwrap(hm_ios_p, (void *)hh_ios_before, NULL);
+    if (hm_pvr_p) hook_unwrap(hm_pvr_p, (void *)hh_pvr_before, NULL);
+    if (hm_pvw_p) hook_unwrap(hm_pvw_p, (void *)hh_pvw_before, NULL);
+    if (hm_gpgid_p) hook_unwrap(hm_gpgid_p, (void *)hh_gpgid_before, NULL);
+    if (hm_gsid_p) hook_unwrap(hm_gsid_p, (void *)hh_gsid_before, NULL);
+    if (hm_sgparam_p) hook_unwrap(hm_sgparam_p, (void *)hh_sgparam_before, NULL);
+    if (hm_ssparam_p) hook_unwrap(hm_ssparam_p, (void *)hh_ssparam_before, NULL);
+    if (hm_srrgi_p) hook_unwrap(hm_srrgi_p, (void *)hh_srrgi_before, NULL);
+    if (hm_ssa_p) hook_unwrap(hm_ssa_p, (void *)hh_ssa_before, NULL);
+    if (hm_sgattr_p) hook_unwrap(hm_sgattr_p, (void *)hh_sgattr_before, NULL);
+    if (hm_ssattr_p) hook_unwrap(hm_ssattr_p, (void *)hh_ssattr_before, NULL);
+    if (hm_grl_p) hook_unwrap(hm_grl_p, (void *)hh_grl_before, NULL);
+    if (hm_kcmp_p) hook_unwrap(hm_kcmp_p, (void *)hh_kcmp_before, NULL);
+    if (hm_rtgsi_p) hook_unwrap(hm_rtgsi_p, (void *)hh_rtgsi_before, NULL);
+    if (hm_ptrace_p) hook_unwrap(hm_ptrace_p, (void *)hh_ptrace_before, NULL);
+    if (hm_peo_p) hook_unwrap(hm_peo_p, (void *)hh_peo_before, NULL);
+    if (hm_tkill_p) hook_unwrap(hm_tkill_p, (void *)hh_tkill_before, NULL);
+    if (hm_rtsq_p) hook_unwrap(hm_rtsq_p, (void *)hh_rtsq_before, NULL);
+    if (hm_setpgid_p) hook_unwrap(hm_setpgid_p, (void *)hh_setpgid_before, NULL);
+    if (hm_execve_p) hook_unwrap(hm_execve_p, (void *)hh_execve_before, NULL);
+    if (hm_execveat_p) hook_unwrap(hm_execveat_p, (void *)hh_execveat_before, NULL);
+}
+
+static void *ph_lookup_any(const char *const *names)
+{
+    int i;
+    for (i = 0; names[i]; i++) {
+        void *p = (void *)kallsyms_lookup_name_by_suffix(names[i]);
+        if (p) return p;
+    }
+    return 0;
 }
 
 static long proc_hide_init(const char *args, const char *event, void *__user r)
 {
+    int missing = 0;
+    static const char *const nofault_names[] = { "copy_from_kernel_nofault", "probe_kernel_read", 0 };
+    static const char *const secid_names[] = { "security_task_getsecid_subj", "security_task_getsecid", 0 };
     (void)args; (void)event; (void)r;
     printk("proc-hide: init enter\n");
-    fn_nofault = (int (*)(void *, const void *, unsigned long))kallsyms_lookup_name_by_suffix("copy_from_kernel_nofault");
+    fn_nofault = (int (*)(void *, const void *, unsigned long))ph_lookup_any(nofault_names);
     fn_find_get_pid = (void *(*)(int))kallsyms_lookup_name_by_suffix("find_get_pid");
     fn_pid_task = (void *(*)(void *, int))kallsyms_lookup_name_by_suffix("pid_task");
     fn_put_pid = (void (*)(void *))kallsyms_lookup_name_by_suffix("put_pid");
     fn_pid_vnr = (int (*)(void *))kallsyms_lookup_name_by_suffix("pid_vnr");
-    fn_getsecid = (int (*)(void *, unsigned int *))kallsyms_lookup_name_by_suffix("security_task_getsecid_subj");
+    fn_getsecid = (int (*)(void *, unsigned int *))ph_lookup_any(secid_names);
     fn_send_sig = (int (*)(int, void *, int))kallsyms_lookup_name_by_suffix("send_sig");
     g_comm_off = (int)kp_btf_member_offset("task_struct", "comm");
     g_st_off = (int)kp_btf_member_offset("task_struct", "start_boottime");
-    if (g_st_off <= 0) g_st_off = 0x720;
     g_cred_off = (int)kp_btf_member_offset("task_struct", "cred");
     g_uid_off = (int)kp_btf_member_offset("cred", "uid");
-    printk("proc-hide: cred off=%#x uid off=%#x\n", g_cred_off, g_uid_off);
-    printk("proc-hide: start_boottime off=%#x\n", g_st_off);
-    printk("proc-hide: syms nofault=%px fgp=%px pt=%px pp=%px vnr=%px\n",
-           fn_nofault, fn_find_get_pid, fn_pid_task, fn_put_pid, fn_pid_vnr);
+    {
+        int dname = (int)kp_btf_member_offset("dentry", "d_name");
+        int qlen = (int)kp_btf_member_offset("qstr", "len");
+        int qname = (int)kp_btf_member_offset("qstr", "name");
+        g_dent_len_off = (dname >= 0 && qlen >= 0) ? dname + qlen : -1;
+        g_dent_name_off = (dname >= 0 && qname >= 0) ? dname + qname : -1;
+        g_pi_vfs_off = (int)kp_btf_member_offset("proc_inode", "vfs_inode");
+    }
+    printk("proc-hide: offs comm=%#x start=%#x cred=%#x uid=%#x dlen=%#x dname=%#x pivfs=%#x\n",
+           g_comm_off, g_st_off, g_cred_off, g_uid_off, g_dent_len_off, g_dent_name_off, g_pi_vfs_off);
+    printk("proc-hide: syms nofault=%px fgp=%px pt=%px pp=%px vnr=%px secid=%px\n",
+           fn_nofault, fn_find_get_pid, fn_pid_task, fn_put_pid, fn_pid_vnr, fn_getsecid);
+#define PH_NEED(cond, what) do { if (!(cond)) { printk("proc-hide: missing required: %s\n", what); missing++; } } while (0)
+    PH_NEED(fn_nofault, "copy_from_kernel_nofault");
+    PH_NEED(fn_find_get_pid, "find_get_pid");
+    PH_NEED(fn_pid_task, "pid_task");
+    PH_NEED(fn_put_pid, "put_pid");
+    PH_NEED(fn_pid_vnr, "pid_vnr");
+    PH_NEED(g_comm_off > 0, "BTF task_struct.comm");
+    PH_NEED(g_st_off > 0, "BTF task_struct.start_boottime");
+    PH_NEED(g_cred_off > 0, "BTF task_struct.cred");
+    PH_NEED(g_uid_off > 0, "BTF cred.uid");
+    PH_NEED(g_dent_len_off > 0, "BTF dentry.d_name.len");
+    PH_NEED(g_dent_name_off > 0, "BTF dentry.d_name.name");
+    PH_NEED(g_pi_vfs_off > 0, "BTF proc_inode.vfs_inode");
+    PH_NEED(kp_tgid_offset() > 0, "task_struct_offset (KP)");
+#undef PH_NEED
+    if (missing) {
+        printk("proc-hide: load refused: %d required items missing\n", missing);
+        return -1;
+    }
     hide_hooks_install();
+    {
+        const char *what = 0;
+        if (!hm_ppl_p) what = "proc_pid_lookup";
+        else if (!hm_ppp_p) what = "proc_pid_permission";
+        else if (!hm_wut_p) what = "wake_up_new_task";
+        else if (!hm_fd64_p) what = "filldir64";
+        if (what) {
+            printk("proc-hide: missing required hook: %s\n", what);
+            printk("proc-hide: load refused\n");
+            hide_hooks_remove();
+            return -1;
+        }
+    }
     printk("proc-hide: hooks installed\n");
     return 0;
 }

@@ -4,6 +4,7 @@
 
 ## 功能
 
+- 全部入口用链式 `hook_wrap`，与其他模块共用同一入口时加载顺序无关
 - 隐藏 `/proc/<pid>`、`/proc/<tid>`：readdir、VFS lookup 与权限检查；符号链接、相对路径、`chdir`、`/proc/self/root/proc/N` 均已覆盖
 - pid 探活类 syscall 返回 ESRCH：kill/tkill/tgkill、rt_sigqueueinfo、rt_tgsigqueueinfo、sched_*、getpriority/setpriority、prlimit64、ioprio_*、ptrace、perf_event_open、process_vm_*、pidfd_open、getpgid/getsid、setpgid、get_robust_list、kcmp
 - 子进程自动继承；条目绑定 `start_boottime`，pid 复用时不会误隐藏
@@ -11,7 +12,7 @@
 
 ## 环境要求
 
-KernelPatch (KernelSU)，内核需开启 BTF。在 5.15.123（SM8550，一加 11）上测试。
+KernelPatch (KernelSU)，arm64，内核需开启 BTF（CONFIG_DEBUG_INFO_BTF）。结构体偏移运行时从 BTF 取，缺必需符号/偏移时加载会拒绝并打印缺什么。在 5.15.123（SM8550，一加 11）上测试；其他内核未验证。
 
 ## 使用
 

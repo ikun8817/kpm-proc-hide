@@ -4,6 +4,7 @@ KernelPatch (KPM) module for KernelSU. Hides a registered process — its `/proc
 
 ## Features
 
+- all entry hooks are chained via `hook_wrap`, so load order does not matter when other modules hook the same function
 - `/proc/<pid>` and `/proc/<tid>` hidden: readdir, VFS lookup and permission checks; symlinks, relative paths, `chdir` and `/proc/self/root/proc/N` are covered
 - pid-probe syscalls return ESRCH: kill/tkill/tgkill, rt_sigqueueinfo, rt_tgsigqueueinfo, sched_*, getpriority/setpriority, prlimit64, ioprio_*, ptrace, perf_event_open, process_vm_*, pidfd_open, getpgid/getsid, setpgid, get_robust_list, kcmp
 - children inherit automatically; entries are tied to `start_boottime` so a reused pid is not hidden by mistake
@@ -11,7 +12,7 @@ KernelPatch (KPM) module for KernelSU. Hides a registered process — its `/proc
 
 ## Requirements
 
-KernelPatch (KernelSU) and a kernel with BTF. Tested on 5.15.123 (SM8550, OnePlus 11).
+KernelPatch (KernelSU), arm64, and a kernel with BTF (CONFIG_DEBUG_INFO_BTF). Struct offsets are resolved from BTF at load time; missing required symbols/offsets refuse the load and print what's missing. Tested on 5.15.123 (SM8550, OnePlus 11); other kernels untested.
 
 ## Usage
 
