@@ -9,6 +9,7 @@ KernelPatch (KPM) module for KernelSU. Hides a registered process — its `/proc
 - pid-probe syscalls return ESRCH: kill/tkill/tgkill, rt_sigqueueinfo, rt_tgsigqueueinfo, sched_*, getpriority/setpriority, prlimit64, ioprio_*, ptrace, perf_event_open, process_vm_*, pidfd_open, getpgid/getsid, setpgid, get_robust_list, kcmp
 - children inherit automatically; entries are tied to `start_boottime` so a reused pid is not hidden by mistake
 - optional hide-by-uid
+- blocks Oplus/ColorOS SurfaceFlinger's `0x6f696665` layer-name query (hooks `binder_transaction` and zeroes a matching outgoing transaction code), so ordinary apps cannot enumerate window/overlay names this way (defeats gpu-check's Oplus route)
 
 ## Requirements
 

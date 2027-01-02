@@ -9,6 +9,7 @@
 - pid 探活类 syscall 返回 ESRCH：kill/tkill/tgkill、rt_sigqueueinfo、rt_tgsigqueueinfo、sched_*、getpriority/setpriority、prlimit64、ioprio_*、ptrace、perf_event_open、process_vm_*、pidfd_open、getpgid/getsid、setpgid、get_robust_list、kcmp
 - 子进程自动继承；条目绑定 `start_boottime`，pid 复用时不会误隐藏
 - 支持按 uid 隐藏
+- 拦截 Oplus/ColorOS SurfaceFlinger 的 `0x6f696665` 图层名查询（hook `binder_transaction`，出站事务 code 命中则清零），普通 App 无法借此枚举窗口/悬浮窗名称（gpu-check 的 Oplus 路线失效）
 
 ## 环境要求
 
